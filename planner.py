@@ -1,107 +1,98 @@
 """
 AI Planner — uses Claude to analyze your GitHub repos and suggest daily tasks.
+Tables: pm_task_log, pm_project_cache
 """
 
 import os
 import json
-import sqlite3
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import anthropic
 
 from scanner import get_repo_summary, scan_all_repos
+from db_config import execute_query, init_tables
 
 logger = logging.getLogger(__name__)
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-DB_PATH = "projects.db"
+
+_TABLES = [
+    """
+    CREATE TABLE IF NOT EXISTS pm_task_log (
+        id SERIAL PRIMARY KEY,
+        log_date TEXT NOT NULL,
+        project_name TEXT,
+        task_description TEXT,
+        status TEXT DEFAULT 'suggested',
+        timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pm_project_cache (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        scan_data TEXT,
+        last_scanned TEXT
+    )
+    """,
+]
 
 
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS task_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            log_date TEXT NOT NULL,
-            project_name TEXT,
-            task_description TEXT,
-            status TEXT DEFAULT 'suggested',
-            timestamp TEXT NOT NULL DEFAULT (datetime('now'))
-        )
-    """)
-
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS project_cache (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            scan_data TEXT,
-            last_scanned TEXT
-        )
-    """)
-
-    c.execute("INSERT OR IGNORE INTO project_cache (id) VALUES (1)")
-    conn.commit()
-    conn.close()
+    init_tables(_TABLES)
+    execute_query(
+        "INSERT INTO pm_project_cache (id) VALUES (1) ON CONFLICT (id) DO NOTHING"
+    )
 
 
 def log_task(project: str, task: str, status: str = "suggested"):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO task_log (log_date, project_name, task_description, status) VALUES (?, ?, ?, ?)",
+    execute_query(
+        "INSERT INTO pm_task_log (log_date, project_name, task_description, status) "
+        "VALUES (%s, %s, %s, %s)",
         (str(date.today()), project, task, status),
     )
-    conn.commit()
-    conn.close()
 
 
 def mark_task_done(project: str):
     """Mark today's task for a project as done."""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
-        "UPDATE task_log SET status = 'done' WHERE project_name = ? AND log_date = ? AND status = 'suggested'",
+    execute_query(
+        "UPDATE pm_task_log SET status = 'done' "
+        "WHERE project_name = %s AND log_date = %s AND status = 'suggested'",
         (project, str(date.today())),
     )
-    conn.commit()
-    conn.close()
 
 
 def get_recent_tasks(days: int = 14) -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
     cutoff = str(date.today() - timedelta(days=days))
-    c.execute(
-        "SELECT log_date, project_name, task_description, status FROM task_log WHERE log_date >= ? ORDER BY timestamp DESC",
+    rows = execute_query(
+        "SELECT log_date, project_name, task_description, status FROM pm_task_log "
+        "WHERE log_date >= %s ORDER BY timestamp DESC",
         (cutoff,),
+        fetch="all",
     )
-    rows = c.fetchall()
-    conn.close()
-    return [{"date": r[0], "project": r[1], "task": r[2], "status": r[3]} for r in rows]
+    return [{"date": r[0], "project": r[1], "task": r[2], "status": r[3]} for r in (rows or [])]
 
 
 def get_project_stats() -> dict:
     """Get stats about which projects have been worked on."""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-
-    c.execute(
-        "SELECT project_name, COUNT(*) FROM task_log WHERE status = 'done' GROUP BY project_name ORDER BY COUNT(*) DESC"
+    rows = execute_query(
+        "SELECT project_name, COUNT(*) FROM pm_task_log WHERE status = 'done' "
+        "GROUP BY project_name ORDER BY COUNT(*) DESC",
+        fetch="all",
     )
-    done_counts = {r[0]: r[1] for r in c.fetchall()}
+    done_counts = {r[0]: r[1] for r in (rows or [])}
 
-    c.execute(
-        "SELECT project_name, COUNT(*) FROM task_log WHERE status = 'suggested' AND log_date < ? GROUP BY project_name",
+    rows = execute_query(
+        "SELECT project_name, COUNT(*) FROM pm_task_log "
+        "WHERE status = 'suggested' AND log_date < %s GROUP BY project_name",
         (str(date.today()),),
+        fetch="all",
     )
-    skipped_counts = {r[0]: r[1] for r in c.fetchall()}
+    skipped_counts = {r[0]: r[1] for r in (rows or [])}
 
-    conn.close()
     return {"completed": done_counts, "skipped": skipped_counts}
 
 
@@ -110,28 +101,22 @@ def get_project_stats() -> dict:
 # ---------------------------------------------------------------------------
 def get_projects(force_refresh: bool = False) -> list[dict]:
     """Get projects, using cache if scanned within last 6 hours."""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT scan_data, last_scanned FROM project_cache WHERE id = 1")
-    row = c.fetchone()
-    conn.close()
+    row = execute_query(
+        "SELECT scan_data, last_scanned FROM pm_project_cache WHERE id = 1",
+        fetch="one",
+    )
 
     if not force_refresh and row and row[0] and row[1]:
-        from datetime import datetime
         last = datetime.fromisoformat(row[1])
         if (datetime.now() - last).total_seconds() < 21600:  # 6 hours
             return json.loads(row[0])
 
     # Fresh scan
     projects = scan_all_repos()
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
-        "UPDATE project_cache SET scan_data = ?, last_scanned = ? WHERE id = 1",
+    execute_query(
+        "UPDATE pm_project_cache SET scan_data = %s, last_scanned = %s WHERE id = 1",
         (json.dumps(projects, default=str), datetime.now().isoformat()),
     )
-    conn.commit()
-    conn.close()
     return projects
 
 
