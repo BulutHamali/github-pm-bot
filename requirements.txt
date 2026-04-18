@@ -1,0 +1,4 @@
+python-telegram-bot[job-queue]==21.10
+anthropic==0.40.0
+PyGithub==2.6.0
+pytz==2024.2
